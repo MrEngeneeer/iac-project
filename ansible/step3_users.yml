@@ -4,6 +4,11 @@
   gather_facts: false
   become: true
   any_errors_fatal: true
+  vars:
+    namespace_roles:
+      developer: view
+      admin: admin
+      tester: view
   environment:
     KUBECONFIG: /etc/kubernetes/admin.conf
   tasks:
@@ -38,7 +43,7 @@
           subjects:
             - {kind: User, name: developer, apiGroup: rbac.authorization.k8s.io}
             - {kind: User, name: admin, apiGroup: rbac.authorization.k8s.io}
-          {% for user, role in [('developer', 'view'), ('admin', 'admin')] %}
+          {% for user, role in namespace_roles.items() %}
           ---
           apiVersion: rbac.authorization.k8s.io/v1
           kind: RoleBinding
@@ -66,26 +71,34 @@
         tmp=$(mktemp /root/iac-clients/client.XXXXXXXX)
         trap 'rm -f "$tmp"' EXIT
         kubeadm kubeconfig user --config=/root/iac-kubeadm.yaml --client-name={{ item }} > "$tmp"
-        kubectl --kubeconfig="$tmp" get nodes
+        kubectl --kubeconfig="$tmp" get pods -n default
         mv "$tmp" "$dst"
       args:
         creates: "/root/iac-clients/{{ item }}.conf"
-      loop: [developer, admin]
+      loop: "{{ namespace_roles.keys() | list }}"
       no_log: true
 
     - name: Прочитать kubeconfig в память текущего запуска
       ansible.builtin.slurp:
         src: "/root/iac-clients/{{ item }}.conf"
-      loop: [developer, admin]
+      loop: "{{ namespace_roles.keys() | list }}"
       register: clients
       no_log: true
 
-- name: Проверить kubectl под обоими Linux-пользователями на каждой ноде
+- name: Проверить kubectl под каждым Linux-пользователем на каждой ноде
   hosts: iac_nodes
   become: true
   gather_facts: false
   any_errors_fatal: true
   tasks:
+    - name: Создать пользователя tester без дополнительных групп
+      ansible.builtin.user:
+        name: tester
+        group: users
+        shell: /bin/bash
+        create_home: true
+        state: present
+
     - name: Создать личные каталоги
       ansible.builtin.file:
         path: "/home/{{ item }}/.kube"
@@ -93,7 +106,7 @@
         owner: "{{ item }}"
         group: users
         mode: '0700'
-      loop: [developer, admin]
+      loop: "{{ hostvars['k8s-master'].clients.results | map(attribute='item') | list }}"
 
     - name: Установить личные kubeconfig с правами 0600
       ansible.builtin.copy:
@@ -114,16 +127,30 @@
           unset KUBECONFIG
           export HOME=/home/{{ item }}
           id -un
-          kubectl auth whoami
-          kubectl get nodes
+          test "$(kubectl auth whoami -o jsonpath={.status.userInfo.username})" = "{{ item }}"
           kubectl get pods -n default
-          if kubectl auth can-i create deployments.apps -n default; then
-            test "{{ item }}" = admin
+          expect_denied() {
+            answer=$(kubectl auth can-i "$@") && exit 1
+            test "$answer" = no
+            echo "$* -> $answer"
+          }
+          if [ "{{ item }}" = tester ]; then
+            case " $(id -nG) " in
+              *" docker "*|*" sudo "*) exit 1 ;;
+            esac
+            expect_denied list nodes
           else
-            test "{{ item }}" = developer
+            kubectl get nodes
+          fi
+          if [ "{{ item }}" = admin ]; then
+            kubectl auth can-i create deployments.apps -n default
+            kubectl auth can-i patch deployments.apps -n default
+          else
+            expect_denied create deployments.apps -n default
+            expect_denied patch deployments.apps -n default
           fi
         '
-      loop: [developer, admin]
+      loop: "{{ hostvars['k8s-master'].clients.results | map(attribute='item') | list }}"
       register: checks
       changed_when: false
 

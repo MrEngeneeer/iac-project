@@ -40,7 +40,7 @@ variable "nodes" {
   type = map(object({ cores = number, memory = number }))
   default = {
     k8s-master = { cores = 2, memory = 4 }
-    k8s-worker = { cores = 2, memory = 4 }
+    k8s-worker = { cores = 2, memory = 8 }
   }
 }
 
