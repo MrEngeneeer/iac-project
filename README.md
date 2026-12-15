@@ -31,8 +31,6 @@
 | `python3 step6.py tunnel` | Открывает доступ к [Swagger UI](http://127.0.0.1:18080/docs) через SSH до нажатия Ctrl+C |
 | `bash stop_ycloud.sh` | Останавливает обе ВМ |
 
-После смены внешних IP повторно сверь отпечатки SSH. Для управления созданными ВМ сохрани локальный файл `terraform/terraform.tfstate`.
-
 ## Подробные инструкции
 
 [Настройка Kubernetes](ansible/STEP3.md) · [Локальный запуск FastAPI](app/README.md) · [Диагностика приложения](k8s/README.md)
