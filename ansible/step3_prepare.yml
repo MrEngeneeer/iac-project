@@ -1,0 +1,161 @@
+---
+- name: Подготовить Ubuntu и проверить Docker через CRI
+  hosts: iac_nodes
+  become: true
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_timeout: 60
+    k8s_repo: https://pkgs.k8s.io/core:/stable:/v1.35/deb/
+    k8s_packages: [kubelet, kubeadm, kubectl]
+    k8s_deb: 1.35.10-1.1
+    cri_package: cri-dockerd_0.4.9.3-0.ubuntu-noble_amd64.deb
+  tasks:
+    - name: Сверить узлы с Terraform и проверить платформу
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.hostname == inventory_hostname
+          - node_ip in ansible_facts.all_ipv4_addresses
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '24.04'
+          - ansible_facts.architecture == 'x86_64'
+
+    - name: Проверить драйвер cgroup Docker
+      ansible.builtin.command: docker info
+      register: docker_info
+      changed_when: false
+      failed_when: "docker_info.rc != 0 or 'Cgroup Driver: systemd' not in docker_info.stdout"
+
+    - name: Отключить активный swap
+      ansible.builtin.command: swapoff -a
+      when: ansible_facts.swaptotal_mb > 0
+
+    - name: Отключить записи swap при загрузке
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^(\s*[^#\s]+\s+\S+\s+swap\s+.*)$'
+        replace: '# iac disabled swap: \1'
+        backup: true
+
+    - name: Загружать модули сети и файловой системы при старте
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/iac-k8s.conf
+        mode: '0644'
+        content: |
+          overlay
+          br_netfilter
+
+    - name: Загрузить модули сейчас
+      ansible.builtin.command:
+        cmd: "modprobe {{ item }}"
+        creates: "/sys/module/{{ item }}"
+      loop: [overlay, br_netfilter]
+
+    - name: Сохранить параметры сетевого стека
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-iac-k8s.conf
+        mode: '0644'
+        content: |
+          net.ipv4.ip_forward = 1
+          net.bridge.bridge-nf-call-iptables = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+
+    - name: Применить параметры сети при расхождении
+      ansible.builtin.shell: |
+        set -eu
+        for key in net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables; do
+          if [ "$(sysctl -n "$key")" != 1 ]; then sysctl -w "$key=1"; fi
+        done
+      register: network_settings
+      changed_when: network_settings.stdout | length > 0
+
+    - name: Установить зависимости
+      ansible.builtin.apt:
+        name: [ca-certificates, gpg, xz-utils, conntrack, socat, iptables, iproute2]
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 300
+
+    - name: Создать каталог ключей APT
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+
+    - name: Скачать ключ репозитория Kubernetes
+      ansible.builtin.get_url:
+        url: "{{ k8s_repo }}Release.key"
+        dest: /etc/apt/keyrings/iac-kubernetes.asc
+        mode: '0644'
+        timeout: 60
+
+    - name: Подключить репозиторий Kubernetes 1.35
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/iac-kubernetes.list
+        mode: '0644'
+        content: |
+          deb [signed-by=/etc/apt/keyrings/iac-kubernetes.asc] {{ k8s_repo }} /
+
+    - name: Установить согласованные версии компонентов Kubernetes
+      ansible.builtin.apt:
+        name: "{{ k8s_packages | map('regex_replace', '$', '=' ~ k8s_deb) | list }}"
+        update_cache: true
+        lock_timeout: 300
+
+    - name: Установить crictl отдельным пакетом из репозитория Kubernetes 1.35
+      ansible.builtin.apt:
+        name: cri-tools=1.35.0-1.1
+        state: present
+        lock_timeout: 300
+
+    - name: Проверить наличие и версию клиента CRI до обращения к Docker
+      ansible.builtin.command: /usr/bin/crictl --version
+      register: cri_client
+      changed_when: false
+
+    - name: Показать версию клиента
+      ansible.builtin.debug:
+        var: cri_client.stdout
+
+    - name: Зафиксировать версии до планового обновления
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop: "{{ k8s_packages }}"
+
+    - name: Включить автозапуск kubelet, конфигурацию создаст kubeadm
+      ansible.builtin.systemd_service:
+        name: kubelet
+        enabled: true
+
+    - name: Получить проверенный пакет Mirantis для Ubuntu Noble
+      ansible.builtin.get_url:
+        url: "https://github.com/Mirantis/cri-dockerd/releases/download/v0.4.9/{{ cri_package }}"
+        dest: "/var/cache/apt/archives/{{ cri_package }}"
+        checksum: sha256:b7c012772042992ee09fa8a3e22ca18dafd04fbef6c8b50a7d8ab8709f869825
+        timeout: 120
+        mode: '0644'
+
+    - name: Установить адаптер Docker для Kubernetes
+      ansible.builtin.apt:
+        deb: "/var/cache/apt/archives/{{ cri_package }}"
+        lock_timeout: 300
+
+    - name: Запустить сокет и службу CRI
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+      loop: [cri-docker.socket, cri-docker.service]
+
+    - name: Запросить версию Docker через протокол CRI
+      ansible.builtin.command: /usr/bin/crictl --runtime-endpoint unix:///var/run/cri-dockerd.sock version
+      register: runtime_check
+      changed_when: false
+      retries: 5
+      delay: 3
+      until: runtime_check.rc == 0 and 'docker' in runtime_check.stdout | lower
+
+    - name: Показать результат проверки CRI
+      ansible.builtin.debug:
+        var: runtime_check.stdout_lines

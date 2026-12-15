@@ -1,0 +1,125 @@
+---
+- name: Создать управляющую ноду и сеть Pod
+  hosts: k8s-master
+  become: true
+  any_errors_fatal: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Проверить адрес управляющей ноды
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.hostname == inventory_hostname
+          - node_ip in ansible_facts.all_ipv4_addresses
+
+    - name: Скачать манифест Flannel до инициализации
+      ansible.builtin.get_url:
+        url: https://github.com/flannel-io/flannel/releases/download/v0.28.8/kube-flannel.yml
+        dest: /root/iac-flannel.yml
+        mode: '0600'
+        timeout: 90
+        checksum: sha256:4148e659a834b51fc9aadc429281c6e80c97e0e25475faacd4cc857dbd16f21b
+
+    - name: Подготовить настройки kubeadm
+      ansible.builtin.copy:
+        dest: /root/iac-kubeadm.yaml
+        mode: '0600'
+        content: |
+          apiVersion: kubeadm.k8s.io/v1beta4
+          kind: InitConfiguration
+          localAPIEndpoint:
+            advertiseAddress: "{{ node_ip }}"
+          nodeRegistration:
+            name: k8s-master
+            criSocket: unix:///var/run/cri-dockerd.sock
+          ---
+          apiVersion: kubeadm.k8s.io/v1beta4
+          kind: ClusterConfiguration
+          kubernetesVersion: v1.35.10
+          controlPlaneEndpoint: "{{ node_ip }}:6443"
+          networking:
+            podSubnet: 10.244.0.0/16
+            serviceSubnet: 10.96.0.0/12
+
+    - name: Проверить конфигурацию kubeadm
+      ansible.builtin.command: kubeadm config validate --config=/root/iac-kubeadm.yaml
+      changed_when: false
+
+    - name: Инициализировать control plane один раз
+      ansible.builtin.command:
+        cmd: kubeadm init --config=/root/iac-kubeadm.yaml --skip-token-print --skip-certificate-key-print
+        creates: /etc/kubernetes/admin.conf
+
+    - name: Дождаться готовности API
+      ansible.builtin.command: kubectl get --raw=/readyz
+      register: api_status
+      changed_when: false
+      retries: 30
+      delay: 5
+      until: api_status.rc == 0
+
+    - name: Настроить Flannel
+      ansible.builtin.command: kubectl apply -f /root/iac-flannel.yml
+      register: cni
+      changed_when: "'created' in cni.stdout or 'configured' in cni.stdout"
+
+- name: Подключить рабочую ноду по внутренней сети
+  hosts: k8s-worker
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Проверить адрес рабочей ноды
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.hostname == inventory_hostname
+          - node_ip in ansible_facts.all_ipv4_addresses
+
+    - name: Проверить доступность API из второй подсети
+      ansible.builtin.wait_for:
+        host: "{{ hostvars['k8s-master'].node_ip }}"
+        port: 6443
+        timeout: 60
+
+    - name: Проверить состояние локального kubelet
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: worker_conf
+
+    - name: Получить временную команду подключения на master
+      ansible.builtin.command: kubeadm token create --ttl 15m --print-join-command --kubeconfig=/etc/kubernetes/admin.conf
+      delegate_to: k8s-master
+      register: join_command
+      no_log: true
+      when: not worker_conf.stat.exists
+
+    - name: Подключить worker через cri-dockerd
+      ansible.builtin.command:
+        cmd: "{{ join_command.stdout | trim }} --cri-socket=unix:///var/run/cri-dockerd.sock --node-name=k8s-worker"
+        creates: /etc/kubernetes/kubelet.conf
+      no_log: true
+      when: not worker_conf.stat.exists
+
+- name: Проверить обе ноды и системные приложения
+  hosts: k8s-master
+  become: true
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Дождаться обеих нод, Flannel и DNS
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - kubectl wait --for=condition=Ready node/k8s-master node/k8s-worker --timeout=300s
+        - kubectl -n kube-flannel rollout status daemonset/kube-flannel-ds --timeout=180s
+        - kubectl -n kube-system rollout status deployment/coredns --timeout=180s
+      changed_when: false
+
+    - name: Получить состояние кластера
+      ansible.builtin.command: kubectl get nodes -o wide
+      register: cluster_nodes
+      changed_when: false
+      failed_when: cluster_nodes.rc != 0 or cluster_nodes.stdout.count('docker://') < 2
+
+    - name: Показать результат для отчёта
+      ansible.builtin.debug:
+        var: cluster_nodes.stdout_lines

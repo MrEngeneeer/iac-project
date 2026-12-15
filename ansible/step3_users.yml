@@ -1,0 +1,135 @@
+---
+- name: Выпустить отдельные клиентские сертификаты и настроить RBAC
+  hosts: k8s-master
+  gather_facts: false
+  become: true
+  any_errors_fatal: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Создать закрытый каталог для пользовательских конфигураций
+      ansible.builtin.file:
+        path: /root/iac-clients
+        state: directory
+        mode: '0700'
+
+    - name: Описать права на просмотр нод и работу в default
+      ansible.builtin.copy:
+        dest: /root/iac-clients/rbac.yaml
+        mode: '0600'
+        content: |
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: iac-node-reader
+          rules:
+            - apiGroups: [""]
+              resources: ["nodes"]
+              verbs: ["get", "list", "watch"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: iac-node-reader
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: iac-node-reader
+          subjects:
+            - {kind: User, name: developer, apiGroup: rbac.authorization.k8s.io}
+            - {kind: User, name: admin, apiGroup: rbac.authorization.k8s.io}
+          {% for user, role in [('developer', 'view'), ('admin', 'admin')] %}
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: iac-{{ user }}
+            namespace: default
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: {{ role }}
+          subjects:
+            - {kind: User, name: {{ user }}, apiGroup: rbac.authorization.k8s.io}
+          {% endfor %}
+
+    - name: Применить права
+      ansible.builtin.command: kubectl apply -f /root/iac-clients/rbac.yaml
+      register: rbac
+      changed_when: "'created' in rbac.stdout or 'configured' in rbac.stdout"
+
+    - name: Создать kubeconfig каждого пользователя без передачи admin.conf
+      ansible.builtin.shell: |
+        set -eu
+        umask 077
+        dst=/root/iac-clients/{{ item }}.conf
+        tmp=$(mktemp /root/iac-clients/client.XXXXXXXX)
+        trap 'rm -f "$tmp"' EXIT
+        kubeadm kubeconfig user --config=/root/iac-kubeadm.yaml --client-name={{ item }} > "$tmp"
+        kubectl --kubeconfig="$tmp" get nodes
+        mv "$tmp" "$dst"
+      args:
+        creates: "/root/iac-clients/{{ item }}.conf"
+      loop: [developer, admin]
+      no_log: true
+
+    - name: Прочитать kubeconfig в память текущего запуска
+      ansible.builtin.slurp:
+        src: "/root/iac-clients/{{ item }}.conf"
+      loop: [developer, admin]
+      register: clients
+      no_log: true
+
+- name: Проверить kubectl под обоими Linux-пользователями на каждой ноде
+  hosts: iac_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Создать личные каталоги
+      ansible.builtin.file:
+        path: "/home/{{ item }}/.kube"
+        state: directory
+        owner: "{{ item }}"
+        group: users
+        mode: '0700'
+      loop: [developer, admin]
+
+    - name: Установить личные kubeconfig с правами 0600
+      ansible.builtin.copy:
+        content: "{{ item.content | b64decode }}"
+        dest: "/home/{{ item.item }}/.kube/config"
+        owner: "{{ item.item }}"
+        group: users
+        mode: '0600'
+        backup: true
+      loop: "{{ hostvars['k8s-master'].clients.results }}"
+      no_log: true
+      diff: false
+
+    - name: Проверить имя пользователя, ноды, Pod и права на Deployment
+      ansible.builtin.shell: |
+        set -eu
+        runuser -u {{ item }} -- sh -ec '
+          unset KUBECONFIG
+          export HOME=/home/{{ item }}
+          id -un
+          kubectl auth whoami
+          kubectl get nodes
+          kubectl get pods -n default
+          if kubectl auth can-i create deployments.apps -n default; then
+            test "{{ item }}" = admin
+          else
+            test "{{ item }}" = developer
+          fi
+        '
+      loop: [developer, admin]
+      register: checks
+      changed_when: false
+
+    - name: Показать результаты проверки без секретов
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines }}"
+      loop: "{{ checks.results }}"
+      loop_control:
+        label: "{{ item.item }}"

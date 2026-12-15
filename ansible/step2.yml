@@ -1,0 +1,103 @@
+---
+# ansible-playbook -i localhost, ansible/step2.yml
+- name: Получить адреса обеих ВМ из Terraform
+  tags: [always]
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  tasks:
+    - name: Прочитать output nodes без изменения инфраструктуры
+      ansible.builtin.command:
+        cmd: terraform output -json nodes
+        chdir: "{{ playbook_dir }}/../terraform"
+      register: tf
+      changed_when: false
+      check_mode: false
+
+    - name: Добавить узлы во временный список Ansible
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: iac_nodes
+        ansible_host: "{{ (tf.stdout | from_json)[item].public_ip }}"
+        expected_ip: "{{ (tf.stdout | from_json)[item].private_ip }}"
+        ansible_user: ubuntu
+        ansible_ssh_private_key_file: "{{ lookup('env', 'HOME') }}/.ssh/iac_key"
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes"
+        ansible_python_interpreter: /usr/bin/python3
+      loop: [k8s-master, k8s-worker]
+      changed_when: false
+
+- name: Подготовить обе ноды
+  hosts: iac_nodes
+  gather_facts: false
+  any_errors_fatal: true
+  strategy: linear
+  become: true
+  vars:
+    lab_users: [developer, admin]
+  pre_tasks:
+    - name: Проверить SSH, Python и sudo
+      ansible.builtin.setup:
+      tags: [always]
+
+    - name: Сверить узел с Terraform до обновления пакетов
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.hostname == inventory_hostname
+          - expected_ip in ansible_facts.all_ipv4_addresses
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '24.04'
+          - ansible_facts.user_id == 'root'
+        success_msg: "{{ inventory_hostname }} ({{ expected_ip }}) доступен, sudo работает"
+      tags: [always]
+
+  tasks:
+    - name: Обновить список пакетов и установленные пакеты
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        upgrade: safe
+        lock_timeout: 300
+        fail_on_autoremove: true
+
+    - name: Установить Docker из репозитория Ubuntu
+      ansible.builtin.apt:
+        name: docker.io
+        state: present
+        install_recommends: true
+        lock_timeout: 300
+
+    - name: Запустить Docker и включить автозапуск
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Создать пользователей с доступом к Docker
+      ansible.builtin.user:
+        name: "{{ item }}"
+        group: users
+        groups: docker
+        append: true
+        shell: /bin/bash
+        create_home: true
+        state: present
+      loop: "{{ lab_users }}"
+
+    - name: Проверить доступ к Docker от имени каждого пользователя без sudo
+      ansible.builtin.command:
+        argv: [runuser, -u, "{{ item }}", "--", docker, ps]
+      loop: "{{ lab_users }}"
+      changed_when: false
+
+    - name: Проверить необходимость перезагрузки
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+
+    - name: Сообщить о необходимости перезагрузки
+      ansible.builtin.debug:
+        msg: "Требуется перезагрузка перед установкой Kubernetes"
+      when: reboot_flag.stat.exists
